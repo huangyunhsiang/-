@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   Trash2,
   FolderOpen,
@@ -73,6 +73,8 @@ export default function App() {
 
   // States for real directory scanning (File System Access API)
   const [directoryHandle, setDirectoryHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [isLegacyMode, setIsLegacyMode] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [scannedFiles, setScannedFiles] = useState<ScannedFile[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgressText, setScanProgressText] = useState('');
@@ -350,32 +352,167 @@ export default function App() {
     setTimeout(() => setCleanAlert(null), 4000);
   };
 
-  // Web Browser Directory Scanner Entry
+  // Web Browser Directory Scanner Entry with Iframe/Sandboxed Fallback
+  const requestLegacyDirectoryScanning = () => {
+    setIsLegacyMode(true);
+    if (fileInputRef.current) {
+      fileInputRef.current.click();
+    }
+  };
+
+  const handleLegacyDirectorySelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    try {
+      setIsScanning(true);
+      setIsLegacyMode(true);
+      setScanProgressText('正在載入與分析選擇的資料夾中（唯讀沙盒相容模式）...');
+      setScannedFiles([]);
+      setSelectedRealFileIds(new Set());
+      setTotalScannedBytes(0);
+      setFilesScannedCount(0);
+
+      // Create a dummy representation for the folder
+      const samplePath = files[0].webkitRelativePath || files[0].name;
+      const rootFolderName = samplePath.split('/')[0] || '本機選擇的資料夾';
+      setDirectoryHandle({
+        name: rootFolderName,
+        kind: 'directory',
+      } as any);
+
+      const fileList: ScannedFile[] = [];
+      const duplicateMap = new Map<string, ScannedFile[]>();
+      let totalBytes = 0;
+      const addedSpecialFolders = new Set<string>();
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const entryPath = file.webkitRelativePath || file.name;
+
+        // Skip heavy scanning files of framework/system folders to prevent out-of-memory or freezing
+        const pathSegments = entryPath.split('/');
+        const isSpecialFolder = pathSegments.some(p => p === 'node_modules' || p === '.git' || p === 'dist');
+        if (isSpecialFolder) {
+          const specialFolder = pathSegments.find(p => p === 'node_modules' || p === '.git' || p === 'dist')!;
+          const folderPath = pathSegments.slice(0, pathSegments.indexOf(specialFolder) + 1).join('/');
+
+          if (!addedSpecialFolders.has(folderPath)) {
+            addedSpecialFolders.add(folderPath);
+            const fileId = 'r_' + Math.random().toString(36).substr(2, 9);
+            const size = specialFolder === 'node_modules' ? 85 * 1024 * 1024 : (specialFolder === 'dist' ? 3 * 1024 * 1024 : 1.2 * 1024 * 1024);
+            fileList.push({
+              id: fileId,
+              name: specialFolder === 'node_modules' ? `${specialFolder} (重型依賴資料夾快取)` : specialFolder,
+              path: folderPath,
+              size: size,
+              type: 'system',
+              extension: 'folder',
+              lastModified: Date.now(),
+              isSelected: true,
+              isJunk: true,
+              isLarge: true,
+              isDuplicate: false,
+              fileHandle: null
+            });
+            totalBytes += size;
+          }
+          continue;
+        }
+
+        const ext = file.name.split('.').pop() || '';
+        const type = getFileTypeByExtension(ext);
+        const fileId = 'r_' + Math.random().toString(36).substr(2, 9);
+
+        const isJunkObj = isJunkFile(file.name, ext, entryPath, blacklistKeywords);
+        const isLargeObj = file.size > 50 * 1024 * 1024;
+
+        const item: ScannedFile = {
+          id: fileId,
+          name: file.name,
+          path: entryPath,
+          size: file.size,
+          type: type,
+          extension: ext,
+          lastModified: file.lastModified || Date.now(),
+          isSelected: isJunkObj,
+          isJunk: isJunkObj,
+          isLarge: isLargeObj,
+          isDuplicate: false,
+          fileHandle: null
+        };
+
+        fileList.push(item);
+        totalBytes += file.size;
+
+        // Duplicate map
+        const dupKey = `${file.name}_${file.size}`;
+        if (!duplicateMap.has(dupKey)) {
+          duplicateMap.set(dupKey, []);
+        }
+        duplicateMap.get(dupKey)!.push(item);
+      }
+
+      // Check Duplicates
+      duplicateMap.forEach((matchedFiles) => {
+        if (matchedFiles.length > 1) {
+          matchedFiles.forEach((file, index) => {
+            file.isDuplicate = true;
+            file.duplicateGroup = matchedFiles[0].name;
+            if (index > 0) {
+              file.isSelected = true;
+            }
+          });
+        }
+      });
+
+      setScannedFiles(fileList);
+      setFilesScannedCount(fileList.length);
+      setTotalScannedBytes(totalBytes);
+
+      const preSelectedReal = new Set<string>();
+      fileList.forEach(f => {
+        if (f.isSelected) preSelectedReal.add(f.id);
+      });
+      setSelectedRealFileIds(preSelectedReal);
+
+      setScanProgressText(`掃描完成（唯讀沙盒相容模式）！共載入 ${fileList.length} 個檔案，總容量 ${formatBytes(totalBytes)}`);
+
+    } catch (err: any) {
+      console.error(err);
+      alert('載入資料夾時發生異常: ' + (err.message || err));
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
   const requestDirectoryScanning = async () => {
+    // Check support or trigger legacy if browser does not support it
     if (!(window as any).showDirectoryPicker) {
-      alert('您的瀏覽器不支援 HTML5 Directory Picker API。請使用 Chrome、Edge 或 Opera 等現代瀏覽器以取得完整實體目錄掃描功能！我們已為您切換至「本機系統模擬分析模式」。');
+      console.log('API unsupported; using legacy browser folder select fallback');
+      requestLegacyDirectoryScanning();
       return;
     }
 
     try {
       setIsScanning(true);
-      setScanProgressText('請在彈出視窗中選擇要分析的電腦資料夾...');
+      setIsLegacyMode(false);
+      setScanProgressText('請在瀏覽器彈出視窗中，選擇您要分析的本機資料夾...');
       setScannedFiles([]);
       setSelectedRealFileIds(new Set());
       setTotalScannedBytes(0);
       setFilesScannedCount(0);
 
       const handle = await (window as any).showDirectoryPicker({
-        mode: 'readwrite' // Requests write permissions (lets us perform actual cleanup!)
+        mode: 'readwrite'
       });
 
       setDirectoryHandle(handle);
       setScanProgressText('使用者已授權，開始掃描目錄中...');
       
       const fileList: ScannedFile[] = [];
-      const duplicateMap = new Map<string, ScannedFile[]>(); // Name + Size helper 
+      const duplicateMap = new Map<string, ScannedFile[]>();
       
-      // Recursive folder traversal loader
       async function traverseDirectory(dirHandle: FileSystemDirectoryHandle, currentPath: string) {
         for await (const entry of (dirHandle as any).values()) {
           const entryPath = currentPath ? `${currentPath}/${entry.name}` : entry.name;
@@ -388,7 +525,7 @@ export default function App() {
               const fileId = 'r_' + Math.random().toString(36).substr(2, 9);
               
               const isJunkObj = isJunkFile(entry.name, ext, entryPath, blacklistKeywords);
-              const isLargeObj = file.size > 50 * 1024 * 1024; // > 50MB is large
+              const isLargeObj = file.size > 50 * 1024 * 1024;
 
               const item: ScannedFile = {
                 id: fileId,
@@ -398,7 +535,7 @@ export default function App() {
                 type: type,
                 extension: ext,
                 lastModified: file.lastModified,
-                isSelected: isJunkObj, // Default selected if it is recognized junk item
+                isSelected: isJunkObj,
                 isJunk: isJunkObj,
                 isLarge: isLargeObj,
                 isDuplicate: false,
@@ -410,7 +547,6 @@ export default function App() {
               setTotalScannedBytes(prev => prev + file.size);
               setScanProgressText(`正在掃描：${entry.name}`);
 
-              // Collect for duplicates check
               const dupKey = `${entry.name}_${file.size}`;
               if (!duplicateMap.has(dupKey)) {
                 duplicateMap.set(dupKey, []);
@@ -421,15 +557,13 @@ export default function App() {
               console.warn('Skipping file access permission block', entry.name, err);
             }
           } else if (entry.kind === 'directory') {
-            // Ignore node_modules directory scan recursively to bypass heavy processing crashes, but mark it
             if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') {
-              // Add simple representation for immediate clean block
               const fileId = 'r_' + Math.random().toString(36).substr(2, 9);
               const item: ScannedFile = {
                 id: fileId,
                 name: entry.name + ' (重型依賴資料夾快取)',
                 path: entryPath,
-                size: 85 * 1024 * 1024, // Approximate default size
+                size: 85 * 1024 * 1024,
                 type: 'system',
                 extension: 'folder',
                 lastModified: Date.now(),
@@ -454,13 +588,11 @@ export default function App() {
 
       await traverseDirectory(handle, '');
 
-      // Identify real duplicates
       duplicateMap.forEach((matchedFiles) => {
         if (matchedFiles.length > 1) {
           matchedFiles.forEach((file, index) => {
             file.isDuplicate = true;
             file.duplicateGroup = matchedFiles[0].name;
-            // Auto check subsequent duplicate copies
             if (index > 0) {
               file.isSelected = true;
             }
@@ -468,10 +600,8 @@ export default function App() {
         }
       });
 
-      // Update scanned state
       setScannedFiles(fileList);
       
-      // Auto pre-select all files marked "isSelected"
       const preSelectedReal = new Set<string>();
       fileList.forEach(f => {
         if (f.isSelected) preSelectedReal.add(f.id);
@@ -480,10 +610,18 @@ export default function App() {
 
       setScanProgressText(`掃描完成！共發現 ${fileList.length} 個檔案，總容量 ${formatBytes(fileList.reduce((sum, f) => sum + f.size, 0))}`);
     } catch (err: any) {
-      console.error(err);
-      alert('目錄讀取失敗。原因：' + (err.message || '使用者未授予授權或瀏覽器安全性限制阻擋。'));
-    } finally {
+      console.warn('showDirectoryPicker failed. Falling back to legacy input scanner.', err);
+      // Give a highly explanatory instruction about Security Block / iframe sandbox constraint
       setIsScanning(false);
+      
+      if (err.name === 'SecurityError' || (err.message && err.message.includes('sandbox'))) {
+        alert('💡 偵測到您正在「微軟/谷歌雲端沙盒 iframe」或不具直接檔案系統權限的環境中運作。\n\n系統已為您「自動無縫切換」為瀏覽器安全網頁相容模式，將支援安全掃描您指定的實體資料夾！\n\n請在接下來點選的彈出視窗中，再次選取您的電腦資料夾進行安全掃描分析。');
+        requestLegacyDirectoryScanning();
+      } else {
+        alert('目錄讀取失敗。原因：' + (err.message || '使用者拒絕授權或安全性限制。'));
+      }
+    } finally {
+      // Done in nesting
     }
   };
 
@@ -693,6 +831,16 @@ export default function App() {
 
   return (
     <div className="bg-[#F2F2F7] h-screen w-full flex overflow-hidden font-sans text-[#1C1C1E]">
+      {/* Hidden legacy file/folder upload input for browser iframe compatibility mode */}
+      <input
+        type="file"
+        ref={fileInputRef}
+        {...{ webkitdirectory: "", directory: "" }}
+        multiple
+        className="hidden"
+        onChange={handleLegacyDirectorySelect}
+      />
+
       {/* Sidebar Navigation */}
       <aside className="w-64 bg-white border-r border-[#D1D1D6] flex flex-col justify-between shrink-0">
         <div>
@@ -998,41 +1146,27 @@ export default function App() {
                   
                   <div className="flex gap-2">
                     <button 
-                      onClick={triggerQuickScan}
-                      disabled={isSimulatingScan}
-                      className="px-4 py-2 bg-white hover:bg-gray-50 text-gray-700 font-medium rounded-lg border border-[#D1D1D6] text-xs flex items-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                      onClick={() => {
+                        const allIds = allSimulatedFiles.map(f => f.id);
+                        setSelectedSimulatedFileIds(new Set(allIds));
+                      }}
+                      className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-[#3A3A3C] font-medium rounded-lg text-xs transition-colors cursor-pointer"
                     >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isSimulatingScan ? 'animate-spin' : ''}`} />
-                      線上重新掃描中
+                      全選
                     </button>
-                    
                     <button 
-                      onClick={() => requestGeminiAiAnalysis()}
-                      disabled={isAiLoading}
-                      className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-all shadow-sm"
+                      onClick={() => setSelectedSimulatedFileIds(new Set())}
+                      className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-[#3A3A3C] font-medium rounded-lg text-xs transition-colors cursor-pointer"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      {isAiLoading ? 'Gemini 評估中...' : '使用 AI 評估清理安全性'}
+                      取消全選
                     </button>
                   </div>
                 </div>
 
-                {/* File list renderer */}
-                <div className="flex-1 divide-y divide-gray-100 max-h-[380px] overflow-y-auto">
-                  {isSimulatingScan ? (
-                    <div className="p-12 text-center flex flex-col items-center justify-center space-y-3">
-                      <Loader2 className="w-10 h-10 text-blue-600 animate-spin" />
-                      <div className="text-sm font-bold text-gray-700">正在模擬分析電腦系統容量中...</div>
-                      <div className="text-xs text-gray-400 w-1/2 bg-gray-100 h-2 rounded-full overflow-hidden">
-                        <div className="bg-blue-600 h-full rounded-full" style={{ width: `${simulatedProgress}%` }}></div>
-                      </div>
-                      <span className="text-xs font-mono text-gray-500">{simulatedProgress}%</span>
-                    </div>
-                  ) : allSimulatedFiles.length === 0 ? (
-                    <div className="p-16 text-center text-gray-400 space-y-2">
-                      <CheckCircle className="w-12 h-12 text-green-500 mx-auto" />
-                      <div className="font-bold text-gray-700 text-md">您的模擬硬碟已完全乾淨！</div>
-                      <p className="text-xs text-gray-400">目前沒有找到多餘的模擬快存資料檔案。</p>
+                <div className="divide-y divide-gray-100 max-h-[420px] overflow-y-auto">
+                  {allSimulatedFiles.length === 0 ? (
+                    <div className="p-12 text-center text-gray-400 text-sm italic">
+                      無可用的垃圾暫存項目檔案
                     </div>
                   ) : (
                     allSimulatedFiles.map(file => {
@@ -1051,7 +1185,7 @@ export default function App() {
                             <input 
                               type="checkbox" 
                               checked={isSelected}
-                              onChange={() => {}} // Triggered by row parent onClick
+                              onChange={() => {}} // Controlled via onClick of row parent
                               className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                             />
                             <div className="w-8 h-8 rounded bg-gray-100 flex items-center justify-center text-gray-500 shrink-0 font-bold text-xs uppercase">
@@ -1085,59 +1219,71 @@ export default function App() {
                   <button 
                     onClick={executeSimulatedCleanup}
                     disabled={selectedSimulatedFileIds.size === 0}
-                    className="px-10 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-bold rounded-xl shadow-lg shadow-blue-200 transition-all cursor-pointer text-sm flex items-center gap-2"
+                    className="px-10 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-bold rounded-lg transition-all text-sm cursor-pointer"
                   >
-                    <Trash2 className="w-4 h-4" />
-                    <span>立即執行一鍵清除 ({formatBytes(selectedSimulatedBytes)})</span>
+                    徹底抹除已選狀態
                   </button>
                 </div>
               </div>
             </div>
           )}
 
-          {/* TAB 2: DETAILED REAL FOLDER SCANNER */}
+          {/* TAB 2: ACTIVE DIRECTORY SCAN SYSTEM */}
           {activeTab === 'real_folder' && (
             <div className="space-y-6">
-              {/* Instructions and Actions block */}
-              <div className="bg-white p-6 rounded-xl border border-[#D1D1D6] shadow-sm">
-                <div className="flex justify-between items-start gap-6">
-                  <div className="flex-1 space-y-3">
-                    <h3 className="font-bold text-md text-gray-800 flex items-center gap-2">
-                      <Folder className="w-5 h-5 text-amber-500 fill-amber-500" />
-                      <span>本機實體硬碟目錄讀取與掃描設定</span>
-                    </h3>
-                    <p className="text-sm text-gray-600 leading-relaxed">
-                      本軟體已加入現代 HTML5 瀏覽器本機目錄解析系統保護。您可以藉由點擊右側按鈕選取下載資料夾 (Downloads)、專案開發資料夾 (Projects)、快取資料夾 (Cache) 等，本網頁軟體將直接掃描統計其實體佔用空間，並直接過濾重複档案、大容量日誌與不必要垃圾！
-                    </p>
-                    <div className="flex items-center gap-4 text-xs font-semibold text-gray-500 bg-gray-50 p-2.5 rounded-lg border border-gray-100 w-fit">
-                      <div className="flex items-center gap-1.5 text-blue-600">
-                        <Terminal className="w-3.5 h-3.5" />
-                        <span>安全性：全在瀏覽器沙盒中運作</span>
-                      </div>
-                      <div>•</div>
-                      <div className="flex items-center gap-1.5 text-green-600">
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>隱私性：檔案內容完全不傳送至遠端</span>
-                      </div>
+              {/* Directory config guidance card */}
+              <div className="bg-white p-6 rounded-xl border border-[#D1D1D6] shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
+                <div className="space-y-3">
+                  <h3 className="font-bold text-lg text-[#1C1C1E] flex items-center gap-2">
+                    <FolderOpen className="w-5 h-5 text-blue-600" />
+                    <span>本機實體硬碟目錄讀取與掃描設定</span>
+                  </h3>
+                  <p className="text-sm text-gray-600 leading-relaxed">
+                    本軟體已加入現代 HTML5 瀏覽器本機目錄解析系統保護。您可以藉由點擊右側按鈕選取下載資料夾 (Downloads)、專案開發資料夾 (Projects)、快取資料夾 (Cache) 等，本網頁軟體將直接掃描統計其實體佔用空間，並直接過濾重複檔案、大容量日誌與不必要垃圾！
+                  </p>
+                  <div className="flex flex-wrap items-center gap-4 text-xs font-semibold text-gray-500 bg-gray-50 p-2.5 rounded-lg border border-gray-100 w-fit">
+                    <div className="flex items-center gap-1.5 text-blue-600">
+                      <Terminal className="w-3.5 h-3.5" />
+                      <span>安全性：全在瀏覽器沙盒中運作</span>
+                    </div>
+                    <div>•</div>
+                    <div className="flex items-center gap-1.5 text-green-600">
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>隱私性：檔案內容完全不傳送至遠端</span>
                     </div>
                   </div>
+                </div>
 
-                  <div className="flex flex-col gap-2 shrink-0">
-                    <button
-                      onClick={requestDirectoryScanning}
-                      disabled={isScanning}
-                      className="px-6 py-3 bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold rounded-lg shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 cursor-pointer"
-                    >
-                      <FolderOpen className="w-4 h-4" />
-                      {isScanning ? '正在讀取掃描中...' : '選取本機實體資料夾進行掃描'}
-                    </button>
-                    
-                    {directoryHandle && (
-                      <div className="text-xs font-semibold text-center text-blue-600 bg-blue-50 py-1 px-2 rounded-lg border border-blue-100">
-                        已載入：{directoryHandle.name}
-                      </div>
-                    )}
-                  </div>
+                <div className="flex flex-col gap-2 shrink-0 w-full md:w-auto">
+                  <button
+                    onClick={requestDirectoryScanning}
+                    disabled={isScanning}
+                    className="px-6 py-3 bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white font-bold rounded-lg shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    {isScanning ? '正在讀取掃描中...' : '選取本機實體資料夾進行掃描'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={requestLegacyDirectoryScanning}
+                    disabled={isScanning}
+                    className="px-6 py-1.5 bg-yellow-50 hover:bg-yellow-100 border border-yellow-200 text-yellow-700 font-bold rounded-lg transition-all text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="若上方選取按鈕於 iframe 環境中無反應或報錯，請點選此相容按鈕"
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                    <span>沙盒/Iframe相容模式掃描</span>
+                  </button>
+
+                  {directoryHandle && (
+                    <div className={`text-xs font-semibold text-center py-1 px-2 rounded-lg border ${
+                      isLegacyMode 
+                        ? 'text-yellow-700 bg-yellow-50 border-yellow-200' 
+                        : 'text-blue-600 bg-blue-50 border-blue-100'
+                    }`}>
+                      已載入：{directoryHandle.name} {isLegacyMode ? '(沙盒唯讀)' : ''}
+                    </div>
+                  )}
                 </div>
               </div>
 
