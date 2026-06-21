@@ -1,0 +1,6 @@
+{
+  "name": "Storage Cleaner & File Analyzer",
+  "description": "An interactive local directory analyzer and simulated system storage cleaner that helps users identify large files, analyze space usage, and clear clutter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
